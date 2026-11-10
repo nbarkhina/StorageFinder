@@ -385,12 +385,19 @@ public sealed class DiskScanSession : IAsyncDisposable
     {
         var path = Normalize(changedPath);
         var parentPath = Path.GetDirectoryName(path);
-        while (parentPath is not null && !_directories.ContainsKey(parentPath))
+        DiskNode? parent = null;
+        while (parentPath is not null)
         {
+            // An inaccessible child can prevent GetFullPath from expanding any 8.3
+            // aliases. Resolve each ancestor separately before looking it up.
+            parentPath = Normalize(parentPath);
+            path = Normalize(Path.Combine(parentPath, Path.GetFileName(path)));
+            if (_directories.TryGetValue(parentPath, out parent))
+                break;
             path = parentPath;
             parentPath = Path.GetDirectoryName(path);
         }
-        if (parentPath is null || !_directories.TryGetValue(parentPath, out var parent))
+        if (parent is null)
             return;
 
         parent.Children!.TryGetValue(path, out var existing);

@@ -1,5 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using StorageFinder.Core;
 
@@ -107,6 +111,7 @@ try
 
     await CheckEventRecovery(root, watcherOverflow: false);
     await CheckEventRecovery(root, watcherOverflow: true);
+    await CheckShortPathNotifications(root);
     await CheckLoggingExclusion(root);
     await CheckScanProgress(root, expectedUsedBytes: 200, expectedPartialPercent: 50);
     await CheckScanProgress(root, expectedUsedBytes: 50, expectedPartialPercent: 99);
@@ -215,6 +220,59 @@ static MapNode? FindMapNode(MapNode node, string path)
 static int CountNodes(MapNode node) => 1 + node.Children.Sum(CountNodes);
 
 static int MapDepth(MapNode node) => node.Children.Count == 0 ? 0 : 1 + node.Children.Max(MapDepth);
+
+static async Task CheckShortPathNotifications(string fixture)
+{
+    if (!OperatingSystem.IsWindows())
+        return;
+    var root = Directory.CreateDirectory(Path.Combine(fixture, "ShortPathNotifications")).FullName;
+    var profiles = Directory.CreateDirectory(Path.Combine(root, "ServiceProfiles")).FullName;
+    var service = Directory.CreateDirectory(Path.Combine(profiles, "LocalService"));
+    WriteSize(Path.Combine(root, "keep.bin"), 100);
+    WriteSize(Path.Combine(service.FullName, "protected.bin"), 200);
+    var buffer = new StringBuilder(32_768);
+    if (NativePaths.GetShortPathName(profiles, buffer, buffer.Capacity) == 0)
+        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    var alias = Path.Combine(root, Path.GetFileName(buffer.ToString()));
+    if (string.Equals(alias, profiles, StringComparison.OrdinalIgnoreCase))
+    {
+        Console.WriteLine("SKIP: short-path notifications (8.3 names are disabled on the temporary volume)");
+        return;
+    }
+    var deniedAccess = service.GetAccessControl();
+    using var identity = WindowsIdentity.GetCurrent();
+    var denial = new FileSystemAccessRule(
+        identity.User ?? throw new InvalidOperationException("The test requires a Windows user identity."),
+        FileSystemRights.Read, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+        PropagationFlags.None, AccessControlType.Deny);
+    deniedAccess.AddAccessRule(denial);
+    try
+    {
+        service.SetAccessControl(deniedAccess);
+        var changedPath = Path.Combine(alias, service.Name, "protected.bin");
+        Assert(Path.GetFullPath(changedPath).StartsWith(alias + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+            "An inaccessible child leaves its ancestor's short alias unexpanded");
+        var snapshots = new ConcurrentQueue<ScanSnapshot>();
+        await using var session = new DiskScanSession(root, snapshots.Enqueue);
+        var initial = await WaitFor(snapshots, state => state.Phase == "watching");
+        session.QueueChange(changedPath);
+        var updated = await WaitFor(snapshots, state => state.Revision > initial.Revision && state.Phase == "watching");
+        Assert(updated.ScannedBytes == 100 && updated.FileCount == 1 && updated.FolderCount == 2,
+            "Short-path notifications must not add duplicate folders or alter totals");
+        Assert(updated.Tree.Children.Count(node => node.IsDirectory) == 1,
+            "A short alias must not become a second service-profiles subtree");
+        session.Navigate(service.FullName);
+        var zoomed = await WaitFor(snapshots, state => state.Revision > updated.Revision && state.Tree.Path == service.FullName);
+        session.Navigate(root);
+        await WaitFor(snapshots, state => state.Revision > zoomed.Revision && state.Tree.Path == root);
+        Console.WriteLine("PASS: inaccessible short-path notifications preserve the index, navigation, and clean disposal");
+    }
+    finally
+    {
+        deniedAccess.RemoveAccessRuleSpecific(denial);
+        service.SetAccessControl(deniedAccess);
+    }
+}
 
 static async Task CheckEventRecovery(string fixture, bool watcherOverflow)
 {
@@ -350,4 +408,10 @@ static async Task<ScanSnapshot> WaitFor(ConcurrentQueue<ScanSnapshot> snapshots,
     }
     var last = snapshots.LastOrDefault();
     throw new TimeoutException($"Expected snapshot not received. Latest: {last?.Phase}, {last?.ScannedBytes} bytes, {last?.Tree.Path}. {last?.Warning}");
+}
+
+internal static class NativePaths
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    internal static extern uint GetShortPathName(string longPath, StringBuilder shortPath, int bufferLength);
 }
