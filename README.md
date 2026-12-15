@@ -21,6 +21,22 @@ dotnet publish .\src\StorageFinder.App --configuration Release --output .\artifa
 
 Keep the executable together with its adjacent files and `Web` directory.
 
+## Publish a release
+
+Create a self-contained Windows x64 distribution that includes .NET, so users do not need to install the .NET Desktop Runtime separately:
+
+```powershell
+dotnet publish .\src\StorageFinder.App --configuration Release --runtime win-x64 --self-contained true --output .\artifacts\StorageFinder
+```
+
+WebView2 is still required and is not included in this ZIP. For Windows on ARM, publish with `win-arm64` instead and use a matching ZIP filename.
+
+1. Zip up the `StorageFinder` folder in .\artifacts and include the entire publish output in the ZIP, keeping the `Web` subfolder intact.
+2. On GitHub, create a release with a new version tag, such as `1.0` or `1.1`. Use a new tag for each release; do not move existing release tags.
+3. Attach the zip file, add release notes, and publish.
+
+Users extract the ZIP and run `StorageFinder.exe` from the extracted folder.
+
 ## Explore
 
 - Choose a drive. Scanning runs on a worker thread and publishes partial maps roughly every 300 ms. The top percentage and progress bar estimate coverage from discovered logical bytes divided by the drive's used space at scan start. This is not an exact workload measurement: hard links, compression, sparse files, and unreadable entries affect it. The estimate is capped at 99% until enumeration finishes, when it changes to 100%. Live updates do not restart the progress bar.
